@@ -8,13 +8,20 @@
 param([switch]$WaitNetwork, [switch]$PeriodicCheck)
 $ErrorActionPreference = "Continue"
 
-# 防止事件触发与定时巡检并发冲突
+# 强制统一控制台编码为 UTF-8，彻底消除 wscript.exe 隐藏窗口 (CP936) 下的输出乱码
+try {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $OutputEncoding = [System.Text.Encoding]::UTF8
+} catch {}
+
+# 防止事件触发与定时巡检并发冲突；关键事件允许最多等待 8 秒，避免被刚启动的巡检误丢弃
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($false, "Local\CampusAutoLoginMutex", [ref]$createdNew)
 $hasLock = $false
 try {
+    $waitMs = if ($PeriodicCheck) { 0 } else { 8000 }
     try {
-        $hasLock = $mutex.WaitOne(0)
+        $hasLock = $mutex.WaitOne($waitMs)
     } catch [System.Threading.AbandonedMutexException] {
         $hasLock = $true
     }
@@ -88,25 +95,14 @@ try {
         return [string]::Equals($A.Trim(), $B.Trim(), [System.StringComparison]::OrdinalIgnoreCase)
     }
 
-    function Get-SavedWlanProfiles {
-        $profiles = @()
-        foreach ($line in (& netsh.exe wlan show profiles 2>$null)) {
-            if ($line -match "^\s*(?:All User Profile|Current User Profile|所有用户配置文件|当前用户配置文件)\s*:\s*(.+)$") {
-                $name = $Matches[1].Trim()
-                if (-not [string]::IsNullOrEmpty($name)) {
-                    $profiles += $name
-                }
-            }
-        }
-        return $profiles
-    }
-
-    function Invoke-NativeWlanScan {
+    function Ensure-WlanHelper {
+        if ("WlanHelper" -as [type]) { return $true }
         try {
-            if (-not ("WlanHelper" -as [type])) {
-                Add-Type -TypeDefinition @"
+            Add-Type -TypeDefinition @"
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 public class WlanHelper {
     public delegate void WlanNotificationCallback(IntPtr data, IntPtr context);
@@ -122,70 +118,158 @@ public class WlanHelper {
     [DllImport("wlanapi.dll")]
     public static extern uint WlanRegisterNotification(IntPtr hClientHandle, uint dwNotifSource, bool bIgnoreDuplicate, WlanNotificationCallback funcCallback, IntPtr pCallbackContext, IntPtr pReserved, out uint pdwPrevNotifSource);
     [DllImport("wlanapi.dll")]
+    public static extern uint WlanGetAvailableNetworkList(IntPtr hClientHandle, ref Guid pInterfaceGuid, uint dwFlags, IntPtr pReserved, out IntPtr ppAvailableNetworkList);
+    [DllImport("wlanapi.dll")]
+    public static extern uint WlanGetProfileList(IntPtr hClientHandle, ref Guid pInterfaceGuid, IntPtr pReserved, out IntPtr ppProfileList);
+    [DllImport("wlanapi.dll")]
     public static extern void WlanFreeMemory(IntPtr pMemory);
 
-    public static int TriggerScanAndWait(int timeoutMs) {
+    public static string[] GetSavedProfiles() {
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         uint ver; IntPtr handle;
-        if (WlanOpenHandle(2, IntPtr.Zero, out ver, out handle) != 0) return -1;
+        if (WlanOpenHandle(2, IntPtr.Zero, out ver, out handle) != 0) return result.ToArray();
         try {
             IntPtr listPtr;
-            if (WlanEnumInterfaces(handle, IntPtr.Zero, out listPtr) != 0) return -2;
+            if (WlanEnumInterfaces(handle, IntPtr.Zero, out listPtr) != 0) return result.ToArray();
             try {
                 int count = Marshal.ReadInt32(listPtr, 0);
-                if (count <= 0) return 0;
-
-                var scanDone = new ManualResetEvent(false);
-                WlanNotificationCallback cb = (dataPtr, ctx) => {
-                    try {
-                        uint src = (uint)Marshal.ReadInt32(dataPtr, 0);
-                        uint code = (uint)Marshal.ReadInt32(dataPtr, 4);
-                        // WLAN_NOTIFICATION_SOURCE_ACM = 8; scan_complete = 7, scan_list_refresh = 26
-                        if (src == 8 && (code == 7 || code == 26)) {
-                            scanDone.Set();
-                        }
-                    } catch { }
-                };
-
-                uint prevSource;
-                uint regRc = WlanRegisterNotification(handle, 8, false, cb, IntPtr.Zero, IntPtr.Zero, out prevSource);
-                try {
-                    for (int i = 0; i < count; i++) {
-                        IntPtr itemPtr = IntPtr.Add(listPtr, 8 + i * 532);
-                        Guid guid = (Guid)Marshal.PtrToStructure(itemPtr, typeof(Guid));
-                        scanDone.Reset();
-                        if (WlanScan(handle, ref guid, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero) == 0 && regRc == 0) {
-                            scanDone.WaitOne(timeoutMs);
-                        }
+                for (int i = 0; i < count; i++) {
+                    IntPtr itemPtr = IntPtr.Add(listPtr, 8 + i * 532);
+                    Guid guid = (Guid)Marshal.PtrToStructure(itemPtr, typeof(Guid));
+                    IntPtr profList;
+                    if (WlanGetProfileList(handle, ref guid, IntPtr.Zero, out profList) == 0) {
+                        try {
+                            int pCount = Marshal.ReadInt32(profList, 0);
+                            for (int j = 0; j < pCount; j++) {
+                                IntPtr pPtr = IntPtr.Add(profList, 8 + j * 516);
+                                string name = Marshal.PtrToStringUni(pPtr);
+                                if (!string.IsNullOrEmpty(name) && seen.Add(name.Trim())) {
+                                    result.Add(name.Trim());
+                                }
+                            }
+                        } finally { WlanFreeMemory(profList); }
                     }
-                    if (regRc != 0) {
-                        Thread.Sleep(3000);
-                    } else {
-                        Thread.Sleep(250);
-                    }
-                } finally {
-                    if (regRc == 0) {
-                        uint dummy;
-                        WlanRegisterNotification(handle, 0, false, null, IntPtr.Zero, IntPtr.Zero, out dummy);
-                    }
-                    GC.KeepAlive(cb);
                 }
-                return count;
             } finally { WlanFreeMemory(listPtr); }
         } finally { WlanCloseHandle(handle, IntPtr.Zero); }
+        return result.ToArray();
+    }
+
+    public static string[] ScanAndGetVisibleSsids(bool skipScan, int timeoutMs, int minSignal) {
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        uint ver; IntPtr handle;
+        if (WlanOpenHandle(2, IntPtr.Zero, out ver, out handle) != 0) return result.ToArray();
+        try {
+            IntPtr listPtr;
+            if (WlanEnumInterfaces(handle, IntPtr.Zero, out listPtr) != 0) return result.ToArray();
+            try {
+                int count = Marshal.ReadInt32(listPtr, 0);
+                if (count <= 0) return result.ToArray();
+
+                if (!skipScan) {
+                    var scanDone = new ManualResetEvent(false);
+                    WlanNotificationCallback cb = (dataPtr, ctx) => {
+                        try {
+                            uint src = (uint)Marshal.ReadInt32(dataPtr, 0);
+                            uint code = (uint)Marshal.ReadInt32(dataPtr, 4);
+                            // WLAN_NOTIFICATION_SOURCE_ACM = 8; scan_complete = 7, scan_list_refresh = 26
+                            if (src == 8 && (code == 7 || code == 26)) {
+                                scanDone.Set();
+                            }
+                        } catch { }
+                    };
+                    uint prevSource;
+                    uint regRc = WlanRegisterNotification(handle, 8, false, cb, IntPtr.Zero, IntPtr.Zero, out prevSource);
+                    try {
+                        for (int i = 0; i < count; i++) {
+                            IntPtr itemPtr = IntPtr.Add(listPtr, 8 + i * 532);
+                            Guid guid = (Guid)Marshal.PtrToStructure(itemPtr, typeof(Guid));
+                            scanDone.Reset();
+                            if (WlanScan(handle, ref guid, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero) == 0 && regRc == 0) {
+                                scanDone.WaitOne(timeoutMs);
+                            }
+                        }
+                        if (regRc != 0) {
+                            Thread.Sleep(3000);
+                        } else {
+                            Thread.Sleep(250);
+                        }
+                    } finally {
+                        if (regRc == 0) {
+                            uint dummy;
+                            WlanRegisterNotification(handle, 0, false, null, IntPtr.Zero, IntPtr.Zero, out dummy);
+                        }
+                        GC.KeepAlive(cb);
+                    }
+                }
+
+                for (int i = 0; i < count; i++) {
+                    IntPtr itemPtr = IntPtr.Add(listPtr, 8 + i * 532);
+                    Guid guid = (Guid)Marshal.PtrToStructure(itemPtr, typeof(Guid));
+                    IntPtr netList;
+                    if (WlanGetAvailableNetworkList(handle, ref guid, 0, IntPtr.Zero, out netList) == 0) {
+                        try {
+                            int nCount = Marshal.ReadInt32(netList, 0);
+                            for (int j = 0; j < nCount; j++) {
+                                IntPtr nPtr = IntPtr.Add(netList, 8 + j * 628);
+                                int ssidLen = Marshal.ReadInt32(nPtr, 512);
+                                int sig = Marshal.ReadInt32(nPtr, 604);
+                                if (ssidLen > 0 && ssidLen <= 32 && sig >= minSignal) {
+                                    byte[] buf = new byte[ssidLen];
+                                    Marshal.Copy(IntPtr.Add(nPtr, 516), buf, 0, ssidLen);
+                                    string ssid = Encoding.UTF8.GetString(buf).Trim();
+                                    if (!string.IsNullOrEmpty(ssid) && seen.Add(ssid)) {
+                                        result.Add(ssid);
+                                    }
+                                }
+                            }
+                        } finally { WlanFreeMemory(netList); }
+                    }
+                }
+            } finally { WlanFreeMemory(listPtr); }
+        } finally { WlanCloseHandle(handle, IntPtr.Zero); }
+        return result.ToArray();
     }
 }
 "@ -ErrorAction Stop
-            }
-            $null = [WlanHelper]::TriggerScanAndWait(6000)
+            return $true
         } catch {
-            # 若无法调用原生扫描 API，仍回退使用当前系统缓存的可见列表
+            return $false
         }
+    }
+
+    function Get-SavedWlanProfiles {
+        if (Ensure-WlanHelper) {
+            try {
+                $native = [WlanHelper]::GetSavedProfiles()
+                if ($native -and $native.Count -gt 0) {
+                    return @($native)
+                }
+            } catch {}
+        }
+        $profiles = @()
+        foreach ($line in (& netsh.exe wlan show profiles 2>$null)) {
+            if ($line -match "^\s*(?:All User Profile|Current User Profile|所有用户配置文件|当前用户配置文件)\s*:\s*(.+)$") {
+                $name = $Matches[1].Trim()
+                if (-not [string]::IsNullOrEmpty($name)) {
+                    $profiles += $name
+                }
+            }
+        }
+        return $profiles
     }
 
     function Get-VisibleSsids {
         param([switch]$SkipScan)
-        if (-not $SkipScan) {
-            Invoke-NativeWlanScan
+        if (Ensure-WlanHelper) {
+            try {
+                $native = [WlanHelper]::ScanAndGetVisibleSsids([bool]$SkipScan, 6000, 20)
+                if ($native -and $native.Count -gt 0) {
+                    return @($native)
+                }
+            } catch {}
         }
         $bestSignal = @{}
         $currentItem = $null
@@ -302,7 +386,7 @@ public class WlanHelper {
             }
         } else {
             if (-not $PeriodicCheck) {
-                Write-Log "INFO" "当前在 [$currentSsid]，周围未发现 [$($candidates -join ' / ')]，保持连接"
+                Write-Log "INFO" "当前在 [$currentSsid]，扫描到 $($visibleSsids.Count) 个可见网络 / $($savedProfiles.Count) 个已保存配置，未发现 [$($candidates -join ' / ')]，保持连接"
             }
             exit 0
         }

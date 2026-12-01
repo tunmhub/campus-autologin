@@ -4,6 +4,11 @@
 # 任务 3:CampusAutoLogin-PriorityWatch —— 每分钟静默巡检(仅在 GD-WLAN 或断网时扫描 DX-WLAN / 手机热点;连着热点或 DX 时直接秒退)
 $ErrorActionPreference = "Stop"
 
+try {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $OutputEncoding = [System.Text.Encoding]::UTF8
+} catch {}
+
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LoginScript = Join-Path $ScriptDir "auto_login.ps1"
 $HiddenLauncher = Join-Path $ScriptDir "run_hidden.vbs"
