@@ -107,7 +107,10 @@ try {
                 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
 public class WlanHelper {
+    public delegate void WlanNotificationCallback(IntPtr data, IntPtr context);
+
     [DllImport("wlanapi.dll")]
     public static extern uint WlanOpenHandle(uint dwClientVersion, IntPtr pReserved, out uint pdwNegotiatedVersion, out IntPtr phClientHandle);
     [DllImport("wlanapi.dll")]
@@ -117,8 +120,11 @@ public class WlanHelper {
     [DllImport("wlanapi.dll")]
     public static extern uint WlanScan(IntPtr hClientHandle, ref Guid pInterfaceGuid, IntPtr pDot11Ssid, IntPtr pIeData, IntPtr pReserved);
     [DllImport("wlanapi.dll")]
+    public static extern uint WlanRegisterNotification(IntPtr hClientHandle, uint dwNotifSource, bool bIgnoreDuplicate, WlanNotificationCallback funcCallback, IntPtr pCallbackContext, IntPtr pReserved, out uint pdwPrevNotifSource);
+    [DllImport("wlanapi.dll")]
     public static extern void WlanFreeMemory(IntPtr pMemory);
-    public static int TriggerScan() {
+
+    public static int TriggerScanAndWait(int timeoutMs) {
         uint ver; IntPtr handle;
         if (WlanOpenHandle(2, IntPtr.Zero, out ver, out handle) != 0) return -1;
         try {
@@ -126,10 +132,42 @@ public class WlanHelper {
             if (WlanEnumInterfaces(handle, IntPtr.Zero, out listPtr) != 0) return -2;
             try {
                 int count = Marshal.ReadInt32(listPtr, 0);
-                for (int i = 0; i < count; i++) {
-                    IntPtr itemPtr = IntPtr.Add(listPtr, 8 + i * 532);
-                    Guid guid = (Guid)Marshal.PtrToStructure(itemPtr, typeof(Guid));
-                    WlanScan(handle, ref guid, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                if (count <= 0) return 0;
+
+                var scanDone = new ManualResetEvent(false);
+                WlanNotificationCallback cb = (dataPtr, ctx) => {
+                    try {
+                        uint src = (uint)Marshal.ReadInt32(dataPtr, 0);
+                        uint code = (uint)Marshal.ReadInt32(dataPtr, 4);
+                        // WLAN_NOTIFICATION_SOURCE_ACM = 8; scan_complete = 7, scan_list_refresh = 26
+                        if (src == 8 && (code == 7 || code == 26)) {
+                            scanDone.Set();
+                        }
+                    } catch { }
+                };
+
+                uint prevSource;
+                uint regRc = WlanRegisterNotification(handle, 8, false, cb, IntPtr.Zero, IntPtr.Zero, out prevSource);
+                try {
+                    for (int i = 0; i < count; i++) {
+                        IntPtr itemPtr = IntPtr.Add(listPtr, 8 + i * 532);
+                        Guid guid = (Guid)Marshal.PtrToStructure(itemPtr, typeof(Guid));
+                        scanDone.Reset();
+                        if (WlanScan(handle, ref guid, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero) == 0 && regRc == 0) {
+                            scanDone.WaitOne(timeoutMs);
+                        }
+                    }
+                    if (regRc != 0) {
+                        Thread.Sleep(3000);
+                    } else {
+                        Thread.Sleep(250);
+                    }
+                } finally {
+                    if (regRc == 0) {
+                        uint dummy;
+                        WlanRegisterNotification(handle, 0, false, null, IntPtr.Zero, IntPtr.Zero, out dummy);
+                    }
+                    GC.KeepAlive(cb);
                 }
                 return count;
             } finally { WlanFreeMemory(listPtr); }
@@ -138,8 +176,7 @@ public class WlanHelper {
 }
 "@ -ErrorAction Stop
             }
-            $null = [WlanHelper]::TriggerScan()
-            Start-Sleep -Seconds 2
+            $null = [WlanHelper]::TriggerScanAndWait(6000)
         } catch {
             # 若无法调用原生扫描 API，仍回退使用当前系统缓存的可见列表
         }
