@@ -13,16 +13,25 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
 
+@SuppressWarnings("deprecation")
 public class WifiMonitorService extends Service {
     private static final String MONITOR_CHANNEL_ID = "dx_wifi_monitor_silent";
     private static final int MONITOR_NOTIFICATION_ID = 1001;
+    private static final long WATCH_INTERVAL_MS = 35_000L;
 
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback wifiCallback;
     private BroadcastReceiver screenUnlockReceiver;
+    private BroadcastReceiver wifiScanReceiver;
+    private Handler watchHandler;
+    private Runnable watchRunnable;
     private volatile long lastTriggerTimeMs = 0L;
 
     public static void ensureRunning(Context context) {
@@ -53,6 +62,8 @@ public class WifiMonitorService extends Service {
         startSilentForeground();
         registerWifiNetworkCallback();
         registerScreenUnlockReceiver();
+        registerWifiScanReceiver();
+        startLightPriorityWatcher();
     }
 
     @Override
@@ -93,7 +104,7 @@ public class WifiMonitorService extends Service {
 
             builder.setSmallIcon(R.drawable.ic_tile)
                     .setContentTitle("DX-WLAN 自动登录守护中")
-                    .setContentText("连上校园网或掉线时将自动静默认证")
+                    .setContentText("连上校园网或 GD 下检测到热点时将自动处理")
                     .setContentIntent(pi)
                     .setOngoing(true);
 
@@ -119,7 +130,6 @@ public class WifiMonitorService extends Service {
                 @Override
                 public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
                     if (caps == null) return;
-                    // 当出现 Captive Portal 标记，或者 Wi-Fi 已连接但失去互联网认证（如凌晨 0 点校园网强制下线）时触发补登
                     boolean hasPortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
                     boolean isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
                     if (hasPortal || !isValidated) {
@@ -139,7 +149,7 @@ public class WifiMonitorService extends Service {
                     if (intent == null) return;
                     String action = intent.getAction();
                     if (Intent.ACTION_USER_PRESENT.equals(action) || Intent.ACTION_SCREEN_ON.equals(action)) {
-                        debouncedTrigger("亮屏解锁巡检", 8000L);
+                        debouncedTrigger("亮屏解锁巡检", 6000L);
                     }
                 }
             };
@@ -148,6 +158,48 @@ public class WifiMonitorService extends Service {
             filter.addAction(Intent.ACTION_SCREEN_ON);
             registerReceiver(screenUnlockReceiver, filter);
         } catch (Throwable ignored) {}
+    }
+
+    private void registerWifiScanReceiver() {
+        try {
+            wifiScanReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (CampusLoginEngine.shouldPeriodicScan(WifiMonitorService.this)) {
+                        debouncedTrigger("系统Wi-Fi扫描感知", 15_000L);
+                    }
+                }
+            };
+            registerReceiver(wifiScanReceiver, new IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION));
+        } catch (Throwable ignored) {}
+    }
+
+    private void startLightPriorityWatcher() {
+        watchHandler = new Handler(Looper.getMainLooper());
+        watchRunnable = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                    boolean isScreenOn = (pm == null) || pm.isInteractive();
+                    // 仅在亮屏且处于 GD-WLAN 或断网状态时才触发扫描，已连 DX 或手机热点时零扫描零耗电
+                    if (isScreenOn && CampusLoginEngine.shouldPeriodicScan(WifiMonitorService.this)) {
+                        try {
+                            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                            if (wm != null && wm.isWifiEnabled()) {
+                                wm.startScan();
+                            }
+                        } catch (Throwable ignored) {}
+                        debouncedTrigger("GD环境定时优选巡检", 15_000L);
+                    }
+                } finally {
+                    if (watchHandler != null) {
+                        watchHandler.postDelayed(this, WATCH_INTERVAL_MS);
+                    }
+                }
+            }
+        };
+        watchHandler.postDelayed(watchRunnable, WATCH_INTERVAL_MS);
     }
 
     private void debouncedTrigger(String reason, long minIntervalMs) {
@@ -162,6 +214,11 @@ public class WifiMonitorService extends Service {
     @Override
     public void onDestroy() {
         try {
+            if (watchHandler != null && watchRunnable != null) {
+                watchHandler.removeCallbacks(watchRunnable);
+            }
+        } catch (Throwable ignored) {}
+        try {
             if (connectivityManager != null && wifiCallback != null) {
                 connectivityManager.unregisterNetworkCallback(wifiCallback);
             }
@@ -169,6 +226,11 @@ public class WifiMonitorService extends Service {
         try {
             if (screenUnlockReceiver != null) {
                 unregisterReceiver(screenUnlockReceiver);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (wifiScanReceiver != null) {
+                unregisterReceiver(wifiScanReceiver);
             }
         } catch (Throwable ignored) {}
         super.onDestroy();

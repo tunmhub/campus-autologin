@@ -1,4 +1,5 @@
-﻿$ErrorActionPreference = "Stop"
+﻿param([switch]$Personal)
+$ErrorActionPreference = "Stop"
 
 $ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = Split-Path -Parent $ProjectDir
@@ -21,6 +22,42 @@ if (Test-Path $BuildDir) {
 }
 New-Item -ItemType Directory -Path "$BuildDir\compiled_res", "$BuildDir\gen", "$BuildDir\classes", "$BuildDir\dex" -Force | Out-Null
 
+# 双轨构建：默认编译脱敏开源版；传入 -Personal 时从 ../config.ps1 注入本地个人参数到构建副本
+$SrcRoot = "$ProjectDir\src"
+if ($Personal) {
+    $ConfigPath = Join-Path $RootDir "config.ps1"
+    if (-not (Test-Path $ConfigPath)) {
+        throw "找不到 $ConfigPath，无法构建个人自用版 APK"
+    }
+    $WlanSsid = "DX-WLAN"
+    $HotspotSsid = ""
+    $FallbackSsid = "GD-WLAN"
+    $CampusUsername = ""
+    $CampusPassword = ""
+    . $ConfigPath
+
+    $PatchedSrc = "$BuildDir\src_patched"
+    Copy-Item $SrcRoot $PatchedSrc -Recurse -Force
+    $AppConfigPath = Join-Path $PatchedSrc "com\campus\dxautologin\AppConfig.java"
+    $appCfgText = [System.IO.File]::ReadAllText($AppConfigPath, [System.Text.Encoding]::UTF8)
+
+    function Escape-JavaStr([string]$s) {
+        if ($null -eq $s) { return "" }
+        return $s.Replace("\", "\\").Replace('"', '\"')
+    }
+
+    $appCfgText = $appCfgText.Replace('public static final String DEFAULT_USERNAME = "";', ('public static final String DEFAULT_USERNAME = "' + (Escape-JavaStr $CampusUsername) + '";'))
+    $appCfgText = $appCfgText.Replace('public static final String DEFAULT_PASSWORD = "";', ('public static final String DEFAULT_PASSWORD = "' + (Escape-JavaStr $CampusPassword) + '";'))
+    $appCfgText = $appCfgText.Replace('public static final String DEFAULT_SSID = "DX-WLAN";', ('public static final String DEFAULT_SSID = "' + (Escape-JavaStr $WlanSsid) + '";'))
+    $appCfgText = $appCfgText.Replace('public static final String DEFAULT_HOTSPOT_SSID = "";', ('public static final String DEFAULT_HOTSPOT_SSID = "' + (Escape-JavaStr $HotspotSsid) + '";'))
+    $appCfgText = $appCfgText.Replace('public static final String DEFAULT_FALLBACK_SSID = "GD-WLAN";', ('public static final String DEFAULT_FALLBACK_SSID = "' + (Escape-JavaStr $FallbackSsid) + '";'))
+    [System.IO.File]::WriteAllText($AppConfigPath, $appCfgText, (New-Object System.Text.UTF8Encoding($false)))
+    $SrcRoot = $PatchedSrc
+    Write-Host "[Mode] 正在构建个人自用版 APK（已注入本地 config.ps1 参数，仅存本地不上传）..." -ForegroundColor Yellow
+} else {
+    Write-Host "[Mode] 正在构建开源通用版 APK（无任何个人敏感信息）..." -ForegroundColor Cyan
+}
+
 Write-Host "[1/6] 使用 aapt2 编译资源..." -ForegroundColor Cyan
 Get-ChildItem -Path "$ProjectDir\res" -File -Recurse | ForEach-Object {
     & $Aapt2 compile $_.FullName -o "$BuildDir\compiled_res"
@@ -39,7 +76,7 @@ if ($LASTEXITCODE -ne 0) { throw "aapt2 link 失败" }
 
 Write-Host "[3/6] 使用 javac 编译 Java 源码..." -ForegroundColor Cyan
 $JavaFiles = @()
-$JavaFiles += (Get-ChildItem -Path "$ProjectDir\src" -Filter "*.java" -Recurse).FullName
+$JavaFiles += (Get-ChildItem -Path $SrcRoot -Filter "*.java" -Recurse).FullName
 $JavaFiles += (Get-ChildItem -Path "$BuildDir\gen" -Filter "*.java" -Recurse).FullName
 
 & javac -encoding UTF-8 --release 8 -classpath $AndroidJar -d "$BuildDir\classes" $JavaFiles
@@ -91,22 +128,29 @@ if (-not (Test-Path $KeystorePath)) {
         -dname "CN=DXAutoLogin, OU=Dorm, O=Campus, L=CN, S=CN, C=CN" | Out-Null
 }
 
-$OutApk1 = Join-Path $RootDir "DX校园网自动登录_鸿蒙专版.apk"
-$OutApk2 = Join-Path $ProjectDir "DXAutoLogin.apk"
+$OutApk = if ($Personal) {
+    Join-Path $RootDir "DX校园网自动登录_个人自用版.apk"
+} else {
+    Join-Path $RootDir "DX校园网自动登录_鸿蒙专版.apk"
+}
 
 & java -jar $ApkSignerJar sign `
     --ks $KeystorePath `
     --ks-key-alias dxkey `
     --ks-pass pass:123456 `
     --key-pass pass:123456 `
-    --out $OutApk1 `
+    --out $OutApk `
     $AlignedApk
 if ($LASTEXITCODE -ne 0) { throw "apksigner 签名失败" }
 
-Copy-Item $OutApk1 $OutApk2 -Force
-& java -jar $ApkSignerJar verify --verbose $OutApk1
+if (-not $Personal) {
+    Copy-Item $OutApk (Join-Path $ProjectDir "DXAutoLogin.apk") -Force
+}
 
-$apkItem = Get-Item $OutApk1
+& java -jar $ApkSignerJar verify --verbose $OutApk
+if ($LASTEXITCODE -ne 0) { throw "apksigner verify 失败" }
+
+$apkItem = Get-Item $OutApk
 Write-Host "========================================" -ForegroundColor Green
 Write-Host "APK 构建与签名成功！" -ForegroundColor Green
 Write-Host "文件路径: $($apkItem.FullName)" -ForegroundColor Green

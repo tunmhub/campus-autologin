@@ -29,6 +29,8 @@ public class MainActivity extends Activity {
     private EditText etUsername;
     private EditText etPassword;
     private EditText etSsid;
+    private EditText etHotspotSsid;
+    private EditText etFallbackSsid;
     private EditText etLoginUrl;
     private Switch swAutoEnabled;
     private Switch swPreferDx;
@@ -80,14 +82,14 @@ public class MainActivity extends Activity {
         // 1. 顶部标题卡片
         LinearLayout headerCard = createCard("#1565C0");
         TextView title = new TextView(this);
-        title.setText("DX-WLAN 校园网自动登录 v1.1");
+        title.setText("DX-WLAN 校园网自动登录 v1.2");
         title.setTextColor(Color.WHITE);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         headerCard.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("鸿蒙 4.2 专版 · 回宿舍自动从 GD-WLAN 切换至 DX-WLAN · 零弹窗打断");
+        subtitle.setText("鸿蒙 4.2 专版 · 连 GD 时自动切 DX / 手机热点 · 已连热点不打断");
         subtitle.setTextColor(Color.parseColor("#E3F2FD"));
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         subtitle.setPadding(0, dp(6), 0, 0);
@@ -96,7 +98,7 @@ public class MainActivity extends Activity {
 
         // 2. 鸿蒙后台保活与抢切设置卡片
         LinearLayout keepAliveCard = createCard("#FFFFFF");
-        TextView kaTitle = createSectionTitle("一、鸿蒙 4.2 保活与「回宿舍优先连 DX」权限");
+        TextView kaTitle = createSectionTitle("一、鸿蒙 4.2 保活与「Wi-Fi 优选切换」权限");
         keepAliveCard.addView(kaTitle);
 
         tvBatteryStatus = new TextView(this);
@@ -123,7 +125,7 @@ public class MainActivity extends Activity {
         lpLeft.rightMargin = dp(8);
         kaBtnRow.addView(btnIgnoreBattery, lpLeft);
 
-        Button btnGrantLoc = createStyledButton("2. 授权扫描DX信号", "#059669", Color.WHITE);
+        Button btnGrantLoc = createStyledButton("2. 授权扫描信号", "#059669", Color.WHITE);
         btnGrantLoc.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -147,7 +149,7 @@ public class MainActivity extends Activity {
         keepAliveCard.addView(kaBtnRow);
 
         TextView kaHint = new TextView(this);
-        kaHint.setText("【重要】请去平板「设置 -> WLAN -> 更多 WLAN 设置 -> WLAN+」把 WLAN+ 关掉！\n这样在教学楼/图书馆（搜不到 DX-WLAN）时平板仍会自动连 GD-WLAN；一旦回到宿舍（搜到 DX-WLAN），本软件就会自动把 Wi-Fi 从 GD 切到 DX 并完成登录，系统也不会再跳回 GD。");
+        kaHint.setText("【说明】请在平板「设置 -> WLAN -> 更多 WLAN 设置」关闭 WLAN+。当连在 GD-WLAN 时若搜到 DX-WLAN 或你开启的手机热点，软件会自动按 DX > 热点 切换；已连上手机热点或 DX-WLAN 后保持稳定连接不切走（首次使用手机热点需先手动连一次保存密码）。");
         kaHint.setTextColor(Color.parseColor("#B45309"));
         kaHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         kaHint.setPadding(0, dp(10), 0, 0);
@@ -156,7 +158,7 @@ public class MainActivity extends Activity {
 
         // 3. 账号与参数配置卡片
         LinearLayout configCard = createCard("#FFFFFF");
-        configCard.addView(createSectionTitle("二、校园网账号与自动切换策略"));
+        configCard.addView(createSectionTitle("二、校园网账号与三级 Wi-Fi 优选设置"));
 
         configCard.addView(createFieldLabel("校园网账号 (wname)"));
         etUsername = createInputBox("输入校园网账号", false);
@@ -166,16 +168,24 @@ public class MainActivity extends Activity {
         etPassword = createInputBox("输入校园网密码", false);
         configCard.addView(etPassword);
 
-        configCard.addView(createFieldLabel("宿舍优先 Wi-Fi 名称 (SSID)"));
+        configCard.addView(createFieldLabel("优先级 1：宿舍校园网名称 (默认 DX-WLAN)"));
         etSsid = createInputBox("默认 DX-WLAN", false);
         configCard.addView(etSsid);
+
+        configCard.addView(createFieldLabel("优先级 2：手机热点名称（留空表示不启用）"));
+        etHotspotSsid = createInputBox("例如 MyPhone_Hotspot（需先在平板连过一次保存密码）", false);
+        configCard.addView(etHotspotSsid);
+
+        configCard.addView(createFieldLabel("优先级 3：保底公共 Wi-Fi 名称（默认 GD-WLAN）"));
+        etFallbackSsid = createInputBox("默认 GD-WLAN", false);
+        configCard.addView(etFallbackSsid);
 
         configCard.addView(createFieldLabel("Portal 登录接口地址"));
         etLoginUrl = createInputBox("http://172.18.0.11/cgi-bin/wlogin.cgi", false);
         configCard.addView(etLoginUrl);
 
         swPreferDx = new Switch(this);
-        swPreferDx.setText("回宿舍自动从 GD-WLAN 切换到 DX-WLAN（教室无 DX 信号时保持连 GD）");
+        swPreferDx.setText("在 GD-WLAN 下自动切向 DX-WLAN 或手机热点（已连热点保持不动）");
         swPreferDx.setTextColor(Color.parseColor("#111827"));
         swPreferDx.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         swPreferDx.setPadding(0, dp(12), 0, dp(6));
@@ -274,6 +284,8 @@ public class MainActivity extends Activity {
         etUsername.setText(AppConfig.getUsername(this));
         etPassword.setText(AppConfig.getPassword(this));
         etSsid.setText(AppConfig.getSsid(this));
+        etHotspotSsid.setText(AppConfig.getHotspotSsid(this));
+        etFallbackSsid.setText(AppConfig.getFallbackSsid(this));
         etLoginUrl.setText(AppConfig.getLoginUrl(this));
         swAutoEnabled.setChecked(AppConfig.isAutoEnabled(this));
         swPreferDx.setChecked(AppConfig.isPreferDxEnabled(this));
@@ -283,18 +295,20 @@ public class MainActivity extends Activity {
         String u = etUsername.getText().toString().trim();
         String p = etPassword.getText().toString();
         String s = etSsid.getText().toString().trim();
+        String hs = etHotspotSsid.getText().toString().trim();
+        String fb = etFallbackSsid.getText().toString().trim();
         String url = etLoginUrl.getText().toString().trim();
         boolean auto = swAutoEnabled.isChecked();
         boolean preferDx = swPreferDx.isChecked();
 
-        AppConfig.saveConfig(this, u, p, s, url, auto, preferDx);
+        AppConfig.saveConfig(this, u, p, s, hs, fb, url, auto, preferDx);
         if (auto) {
             WifiMonitorService.ensureRunning(this);
         } else {
             WifiMonitorService.stopServiceIfRunning(this);
         }
         if (showToast) {
-            Toast.makeText(this, "配置已保存，自动抢切 DX 与静默登录已生效", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "配置已保存，Wi-Fi 优选切换与静默登录已生效", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -316,10 +330,10 @@ public class MainActivity extends Activity {
                 hasLoc = checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") == 0;
             }
             if (hasLoc) {
-                tvLocationStatus.setText("Wi-Fi 信号识别权限：✓ 已授权（可在连上 GD-WLAN 时自动扫描周围是否有 DX-WLAN 并切换）");
+                tvLocationStatus.setText("Wi-Fi 信号识别权限：✓ 已授权（可在连上 GD-WLAN 时自动检测并切换 DX 或热点）");
                 tvLocationStatus.setTextColor(Color.parseColor("#059669"));
             } else {
-                tvLocationStatus.setText("Wi-Fi 信号识别权限：⚠ 尚未授予位置权限（无法从 GD 自动切到 DX），请点击下方按钮 2");
+                tvLocationStatus.setText("Wi-Fi 信号识别权限：⚠ 尚未授予位置权限（无法从 GD 自动切到 DX/热点），请点击下方按钮 2");
                 tvLocationStatus.setTextColor(Color.parseColor("#D97706"));
             }
         } catch (Throwable ignored) {}

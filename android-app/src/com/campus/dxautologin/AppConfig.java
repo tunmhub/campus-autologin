@@ -3,7 +3,9 @@ package com.campus.dxautologin;
 import android.content.Context;
 import android.content.SharedPreferences;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 
 public class AppConfig {
@@ -11,6 +13,8 @@ public class AppConfig {
     private static final String KEY_USERNAME = "username";
     private static final String KEY_PASSWORD = "password";
     private static final String KEY_SSID = "ssid";
+    private static final String KEY_HOTSPOT_SSID = "hotspot_ssid";
+    private static final String KEY_FALLBACK_SSID = "fallback_ssid";
     private static final String KEY_LOGIN_URL = "login_url";
     private static final String KEY_PROBE_URL = "probe_url";
     private static final String KEY_AUTO_ENABLED = "auto_enabled";
@@ -21,6 +25,8 @@ public class AppConfig {
     public static final String DEFAULT_USERNAME = "";
     public static final String DEFAULT_PASSWORD = "";
     public static final String DEFAULT_SSID = "DX-WLAN";
+    public static final String DEFAULT_HOTSPOT_SSID = "";
+    public static final String DEFAULT_FALLBACK_SSID = "GD-WLAN";
     public static final String DEFAULT_LOGIN_URL = "http://172.18.0.11/cgi-bin/wlogin.cgi";
     public static final String DEFAULT_PROBE_URL = "http://172.18.0.11/";
 
@@ -40,6 +46,32 @@ public class AppConfig {
         return prefs(ctx).getString(KEY_SSID, DEFAULT_SSID).trim();
     }
 
+    public static String getHotspotSsid(Context ctx) {
+        return prefs(ctx).getString(KEY_HOTSPOT_SSID, DEFAULT_HOTSPOT_SSID).trim();
+    }
+
+    public static String getFallbackSsid(Context ctx) {
+        return prefs(ctx).getString(KEY_FALLBACK_SSID, DEFAULT_FALLBACK_SSID).trim();
+    }
+
+    public static List<String> getPriorityList(Context ctx) {
+        List<String> list = new ArrayList<>();
+        String dx = getSsid(ctx);
+        String hotspot = getHotspotSsid(ctx);
+        String fallback = getFallbackSsid(ctx);
+        if (!dx.isEmpty()) list.add(dx);
+        if (!hotspot.isEmpty() && !containsIgnoreCase(list, hotspot)) list.add(hotspot);
+        if (!fallback.isEmpty() && !containsIgnoreCase(list, fallback)) list.add(fallback);
+        return list;
+    }
+
+    private static boolean containsIgnoreCase(List<String> list, String item) {
+        for (String s : list) {
+            if (s.equalsIgnoreCase(item)) return true;
+        }
+        return false;
+    }
+
     public static String getLoginUrl(Context ctx) {
         return prefs(ctx).getString(KEY_LOGIN_URL, DEFAULT_LOGIN_URL).trim();
     }
@@ -56,11 +88,22 @@ public class AppConfig {
         return prefs(ctx).getBoolean(KEY_PREFER_DX, true);
     }
 
-    public static void saveConfig(Context ctx, String username, String password, String ssid, String loginUrl, boolean autoEnabled, boolean preferDx) {
+    public static void saveConfig(
+            Context ctx,
+            String username,
+            String password,
+            String ssid,
+            String hotspotSsid,
+            String fallbackSsid,
+            String loginUrl,
+            boolean autoEnabled,
+            boolean preferDx) {
         prefs(ctx).edit()
                 .putString(KEY_USERNAME, username == null ? "" : username.trim())
                 .putString(KEY_PASSWORD, password == null ? "" : password)
                 .putString(KEY_SSID, ssid == null ? DEFAULT_SSID : ssid.trim())
+                .putString(KEY_HOTSPOT_SSID, hotspotSsid == null ? "" : hotspotSsid.trim())
+                .putString(KEY_FALLBACK_SSID, fallbackSsid == null ? "" : fallbackSsid.trim())
                 .putString(KEY_LOGIN_URL, (loginUrl == null || loginUrl.trim().isEmpty()) ? DEFAULT_LOGIN_URL : loginUrl.trim())
                 .putBoolean(KEY_AUTO_ENABLED, autoEnabled)
                 .putBoolean(KEY_PREFER_DX, preferDx)
@@ -87,7 +130,7 @@ public class AppConfig {
 
     public static String getLogs(Context ctx) {
         String logs = prefs(ctx).getString(KEY_LOGS, "");
-        return logs.isEmpty() ? "暂无运行记录（连上 DX-WLAN 或在宿舍从 GD-WLAN 自动切换时将静默记录）" : logs;
+        return logs.isEmpty() ? "暂无运行记录（连上 DX-WLAN 或在 GD-WLAN 下检测到 DX/热点时将静默记录）" : logs;
     }
 
     public static void clearLogs(Context ctx) {

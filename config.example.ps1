@@ -3,8 +3,12 @@
 $CampusUsername = "你的校园网账号"
 $CampusPassword = "你的校园网密码"
 
-# 只在这个 WiFi 下工作;改成 $null 表示任意 WiFi 都检测
+# Wi-Fi 优先级配置: 校园网(DX-WLAN) > 手机热点 > 保底公共WiFi(GD-WLAN)
+# 仅在未连网或连接保底公共 Wi-Fi 时向上自动切换;已连校园网或手机热点时绝不切走
 $WlanSsid = "DX-WLAN"
+$HotspotSsid = ""          # 选填你的手机热点名称，留空表示不启用热点自动切换
+$FallbackSsid = "GD-WLAN" # 保底公共 Wi-Fi 名称，留空表示不启用
+$EnableAutoPriority = $true
 
 # Portal 服务器信息(已探测好,一般不需要改)
 $PortalLoginUrl = "http://172.18.0.11/cgi-bin/wlogin.cgi"

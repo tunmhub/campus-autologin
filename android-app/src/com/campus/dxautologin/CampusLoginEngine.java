@@ -28,6 +28,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -74,12 +75,33 @@ public class CampusLoginEngine {
         });
     }
 
+    /**
+     * 仅在“未连任何 Wi-Fi”或“当前连在保底网络(GD-WLAN)”时才需要主动扫描切换；
+     * 已连 DX-WLAN、手机热点或其他家庭 Wi-Fi 时返回 false，零扫描零打断。
+     */
+    public static boolean shouldPeriodicScan(Context ctx) {
+        if (!AppConfig.isAutoEnabled(ctx) || !AppConfig.isPreferDxEnabled(ctx)) {
+            return false;
+        }
+        ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+        Network wifiNetwork = findActiveWifiNetwork(cm);
+        if (wifiNetwork == null) {
+            return true;
+        }
+        String currentSsid = getReadableSsid(ctx);
+        String fallbackSsid = AppConfig.getFallbackSsid(ctx);
+        return currentSsid != null && !fallbackSsid.isEmpty() && currentSsid.equalsIgnoreCase(fallbackSsid);
+    }
+
     private static void runLoginFlow(Context ctx, String source, boolean isManual, Callback callback) {
         String username = AppConfig.getUsername(ctx);
         String password = AppConfig.getPassword(ctx);
-        String targetSsid = AppConfig.getSsid(ctx);
+        String dxSsid = AppConfig.getSsid(ctx);
+        String hotspotSsid = AppConfig.getHotspotSsid(ctx);
+        String fallbackSsid = AppConfig.getFallbackSsid(ctx);
         String loginUrl = AppConfig.getLoginUrl(ctx);
         String probeUrl = AppConfig.getProbeUrl(ctx);
+        boolean autoSwitch = AppConfig.isPreferDxEnabled(ctx);
 
         if (username.isEmpty() || password.isEmpty()) {
             AppConfig.appendLog(ctx, "ERROR", "账号或密码为空，请先打开 DX校园网设置 填写");
@@ -88,72 +110,120 @@ public class CampusLoginEngine {
             return;
         }
 
-        // 注册高优先级网络建议（辅助系统底层提高 DX-WLAN 优先级）
-        registerHighPrioritySuggestion(ctx, targetSsid);
+        // 仅对开放的校园网 DX-WLAN 注册高优先级系统建议（不对加密手机热点发无密码 suggestion）
+        registerHighPrioritySuggestion(ctx, dxSsid);
 
         ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
         Network wifiNetwork = findActiveWifiNetwork(cm);
+        String currentSsid = (wifiNetwork != null) ? getReadableSsid(ctx) : null;
 
-        // 若当前未连接任何 Wi-Fi，但周围有 DX-WLAN 信号，也尝试主动连接 DX-WLAN
+        // 场景 A：当前未连接任何 Wi-Fi -> 按 DX > 热点 > GD 尝试连接最高优先级可见网络
         if (wifiNetwork == null) {
-            if (AppConfig.isPreferDxEnabled(ctx) && !targetSsid.isEmpty() && isTargetSsidInRange(ctx, targetSsid)) {
-                AppConfig.appendLog(ctx, "INFO", "[" + source + "] 当前未连 Wi-Fi，检测到周围有 [" + targetSsid + "]，尝试自动连接...");
-                if (switchToTargetWifi(ctx, targetSsid)) {
-                    wifiNetwork = waitForWifiConnected(cm, ctx, targetSsid, 7000);
+            if (autoSwitch) {
+                List<String> allCandidates = AppConfig.getPriorityList(ctx);
+                ScanResult best = findBestVisibleResult(ctx, allCandidates);
+                if (best != null) {
+                    AppConfig.appendLog(ctx, "INFO", "[" + source + "] 当前未连 Wi-Fi，检测到可用网络 [" + best.SSID + "]，尝试自动连接...");
+                    boolean switched = switchToTargetWifi(ctx, best.SSID, isOpenSecurity(best));
+                    if (switched) {
+                        Network connectedNet = waitForWifiConnected(cm, ctx, best.SSID, 8000);
+                        if (connectedNet != null) {
+                            wifiNetwork = connectedNet;
+                            currentSsid = getReadableSsid(ctx);
+                            AppConfig.appendLog(ctx, "OK", "[" + source + "] 已自动连接至 [" + best.SSID + "]");
+                            if (!dxSsid.isEmpty() && !best.SSID.equalsIgnoreCase(dxSsid)) {
+                                notifyCallback(callback, true, "已自动连接 " + best.SSID);
+                                return;
+                            }
+                        }
+                    }
                 }
             }
             if (wifiNetwork == null) {
                 if (isManual) {
-                    AppConfig.appendLog(ctx, "INFO", "[" + source + "] 当前未连接任何 Wi-Fi（周围亦未扫到 " + targetSsid + "）");
+                    AppConfig.appendLog(ctx, "INFO", "[" + source + "] 当前未连接任何 Wi-Fi");
                     notifyCallback(callback, false, "当前未连接 Wi-Fi");
                 }
                 return;
             }
         }
 
-        // 1. 检查当前连接的 SSID：若当前连的是 GD-WLAN 等其他 Wi-Fi，检查周围是否有 DX-WLAN 信号！
-        String currentSsid = getReadableSsid(ctx);
-        if (currentSsid != null && !targetSsid.isEmpty() && !currentSsid.equalsIgnoreCase(targetSsid)) {
-            if (AppConfig.isPreferDxEnabled(ctx) && isTargetSsidInRange(ctx, targetSsid)) {
+        // 场景 B：当前已连手机热点 -> 保持连接，绝不切走、绝不扫描
+        if (currentSsid != null && !hotspotSsid.isEmpty() && currentSsid.equalsIgnoreCase(hotspotSsid)) {
+            if (isManual) {
+                AppConfig.appendLog(ctx, "INFO", "[" + source + "] 当前已连接手机热点 [" + currentSsid + "]，保持连接不切换");
+                notifyCallback(callback, true, "当前已连手机热点 (" + currentSsid + ")，保持连接不切换");
+            }
+            return;
+        }
+
+        // 场景 C：当前已连保底公共网络 (GD-WLAN) -> 扫描周围是否有 DX-WLAN > 手机热点
+        if (currentSsid != null && !fallbackSsid.isEmpty() && currentSsid.equalsIgnoreCase(fallbackSsid)) {
+            if (!autoSwitch) {
+                if (isManual) {
+                    AppConfig.appendLog(ctx, "INFO", "[" + source + "] 当前 Wi-Fi [" + currentSsid + "] 非 [" + dxSsid + "]，自动切换未开启");
+                    notifyCallback(callback, false, "当前 Wi-Fi (" + currentSsid + ") 不是 " + dxSsid);
+                }
+                return;
+            }
+
+            List<String> higherCandidates = new ArrayList<>();
+            if (!dxSsid.isEmpty()) higherCandidates.add(dxSsid);
+            if (!hotspotSsid.isEmpty() && !hotspotSsid.equalsIgnoreCase(dxSsid)) higherCandidates.add(hotspotSsid);
+
+            ScanResult bestHigher = findBestVisibleResult(ctx, higherCandidates);
+            if (bestHigher != null) {
                 long now = System.currentTimeMillis();
                 if (isManual || (now - lastSwitchAttemptTimeMs > 15_000L)) {
                     lastSwitchAttemptTimeMs = now;
-                    AppConfig.appendLog(ctx, "INFO", "[" + source + "] 当前连在 [" + currentSsid + "]，检测到宿舍 [" + targetSsid + "] 信号，正在自动切换至 [" + targetSsid + "]...");
-                    boolean switched = switchToTargetWifi(ctx, targetSsid);
+                    AppConfig.appendLog(ctx, "INFO", "[" + source + "] 当前连在 [" + currentSsid + "]，检测到 [" + bestHigher.SSID + "] 信号，正在自动切换...");
+                    boolean switched = switchToTargetWifi(ctx, bestHigher.SSID, isOpenSecurity(bestHigher));
                     if (switched) {
-                        Network newWifi = waitForWifiConnected(cm, ctx, targetSsid, 8000);
+                        Network newWifi = waitForWifiConnected(cm, ctx, bestHigher.SSID, 8000);
                         if (newWifi != null) {
                             wifiNetwork = newWifi;
                             currentSsid = getReadableSsid(ctx);
-                            AppConfig.appendLog(ctx, "OK", "[" + source + "] 已成功从前期网络切换至 [" + targetSsid + "]，继续检查登录...");
+                            AppConfig.appendLog(ctx, "OK", "[" + source + "] 已成功从 [" + fallbackSsid + "] 切换至 [" + bestHigher.SSID + "]");
+                            if (!dxSsid.isEmpty() && !bestHigher.SSID.equalsIgnoreCase(dxSsid)) {
+                                // 切换到手机热点后直接结束，无需执行校园网 Portal 登录
+                                notifyCallback(callback, true, "已自动切换至手机热点 " + bestHigher.SSID);
+                                return;
+                            }
                         } else {
-                            AppConfig.appendLog(ctx, "WARN", "[" + source + "] 已发起切换至 [" + targetSsid + "]，等待系统完成连接（建议在平板 WLAN 设置中关闭 WLAN+）");
+                            AppConfig.appendLog(ctx, "WARN", "[" + source + "] 已发起切换至 [" + bestHigher.SSID + "]，等待系统完成连接（建议关闭鸿蒙 WLAN+）");
                             if (isManual) {
-                                notifyCallback(callback, false, "已发起切换到 " + targetSsid + "，若系统未切过去请关闭鸿蒙 WLAN+");
+                                notifyCallback(callback, false, "已发起切换到 " + bestHigher.SSID + "，若未切过去请关闭鸿蒙 WLAN+");
                             }
                             return;
                         }
                     } else {
-                        AppConfig.appendLog(ctx, "WARN", "[" + source + "] 自动切换到 [" + targetSsid + "] 受系统限制，请在平板设置中关闭「WLAN+」");
+                        if (isManual) {
+                            notifyCallback(callback, false, "切换到 " + bestHigher.SSID + " 未成功，请检查是否已保存热点密码并关闭 WLAN+");
+                        }
+                        return;
                     }
+                } else {
+                    return;
                 }
             } else {
-                // 周围没有 DX-WLAN 信号（在教学楼/图书馆），安心保持在 GD-WLAN，绝不打扰！
                 if (isManual) {
-                    AppConfig.appendLog(ctx, "INFO", "[" + source + "] 当前 Wi-Fi [" + currentSsid + "] 且周围无 [" + targetSsid + "] 信号（不在宿舍），保持当前连接");
-                    notifyCallback(callback, true, "当前连在 " + currentSsid + "（周围无 " + targetSsid + " 信号，保持连接）");
+                    AppConfig.appendLog(ctx, "INFO", "[" + source + "] 当前连在 [" + currentSsid + "]，周围未发现 DX 或手机热点，保持连接");
+                    notifyCallback(callback, true, "当前连在 " + currentSsid + "（周围无 DX/热点信号，保持连接）");
                 }
                 return;
             }
         }
 
-        // 若再次检查仍确定在非目标 Wi-Fi 下，直接返回
-        currentSsid = getReadableSsid(ctx);
-        if (currentSsid != null && !targetSsid.isEmpty() && !currentSsid.equalsIgnoreCase(targetSsid)) {
+        // 场景 D：已连其他非托管 Wi-Fi（如家庭 Wi-Fi）-> 绝不切换
+        if (currentSsid != null && !dxSsid.isEmpty() && !currentSsid.equalsIgnoreCase(dxSsid)) {
+            if (isManual) {
+                AppConfig.appendLog(ctx, "INFO", "[" + source + "] 当前 Wi-Fi [" + currentSsid + "] 非托管校园网络，保持连接");
+                notifyCallback(callback, true, "当前连在 " + currentSsid + "（非校园网，保持连接）");
+            }
             return;
         }
 
-        // 2. 第一轮在线探测（绑定 Wi-Fi 网卡通道，绝不误走流量或 VPN）
+        // 场景 E：当前已连 DX-WLAN（或因无定位权限导致 currentSsid == null，交由内网网关 172.18.0.11 兜底识别）
         if (isWifiOnline(wifiNetwork)) {
             long now = System.currentTimeMillis();
             if (isManual || (now - lastOnlineLogTimeMs > 120_000L)) {
@@ -169,7 +239,7 @@ public class CampusLoginEngine {
             return;
         }
 
-        // 3. 确认是否处于校园网环境：探测内网网关 http://172.18.0.11/ 是否可达
+        // 探测内网网关 http://172.18.0.11/ 是否可达
         if (!waitForPortalReachable(wifiNetwork, probeUrl, isManual ? 6000 : 12000)) {
             if (isManual) {
                 AppConfig.appendLog(ctx, "WARN", "[" + source + "] 校园网网关 (172.18.0.11) 不可达，当前不在宿舍 DX-WLAN 网络下");
@@ -178,7 +248,7 @@ public class CampusLoginEngine {
             return;
         }
 
-        // 4. 二次确认离线（防止连网瞬间抖动误判）
+        // 二次确认离线（防连网瞬间抖动误判）
         sleepQuietly(800);
         if (isWifiOnline(wifiNetwork)) {
             AppConfig.appendLog(ctx, "INFO", "[" + source + "] 复检网络已在线，无需登录");
@@ -188,7 +258,7 @@ public class CampusLoginEngine {
 
         AppConfig.appendLog(ctx, "INFO", "[" + source + "] 检测到 DX-WLAN 离线，开始自动登录...");
 
-        // 5. 提交 Dr.COM 表单登录
+        // 提交 Dr.COM 表单登录
         String lastResponseSnippet = "";
         for (int attempt = 1; attempt <= 2; attempt++) {
             lastResponseSnippet = sendPortalLoginPost(wifiNetwork, loginUrl, username, password);
@@ -211,7 +281,6 @@ public class CampusLoginEngine {
             }
         }
 
-        // 6. 连续 2 次失败：写日志并弹出系统通知栏提醒
         if (lastResponseSnippet.isEmpty()) {
             lastResponseSnippet = "(Portal 无响应)";
         } else if (lastResponseSnippet.length() > 160) {
@@ -224,36 +293,51 @@ public class CampusLoginEngine {
     }
 
     /**
-     * 检测周围 Wi-Fi 扫描列表中是否存在目标 SSID（如 DX-WLAN）且信号强度合理 (>= -82 dBm)
+     * 按优先级列表扫描并返回周围信号强度合格 (>= -84 dBm) 的最高优先级可见网络
      */
-    public static boolean isTargetSsidInRange(Context ctx, String targetSsid) {
-        if (targetSsid == null || targetSsid.isEmpty()) return false;
+    private static ScanResult findBestVisibleResult(Context ctx, List<String> candidates) {
+        if (candidates == null || candidates.isEmpty()) return null;
         try {
             WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-            if (wm == null || !wm.isWifiEnabled()) return false;
+            if (wm == null || !wm.isWifiEnabled()) return null;
 
             try {
                 wm.startScan();
             } catch (Throwable ignored) {}
 
             List<ScanResult> results = wm.getScanResults();
-            if (results != null) {
+            if (results == null || results.isEmpty()) return null;
+
+            for (String target : candidates) {
+                if (target == null || target.trim().isEmpty()) continue;
+                ScanResult strongest = null;
                 for (ScanResult sr : results) {
-                    if (sr != null && sr.SSID != null && sr.SSID.equalsIgnoreCase(targetSsid)) {
-                        if (sr.level >= -84) {
-                            return true;
+                    if (sr != null && sr.SSID != null && sr.SSID.equalsIgnoreCase(target.trim()) && sr.level >= -84) {
+                        if (strongest == null || sr.level > strongest.level) {
+                            strongest = sr;
                         }
                     }
                 }
+                if (strongest != null) {
+                    return strongest;
+                }
             }
         } catch (Throwable ignored) {}
-        return false;
+        return null;
+    }
+
+    private static boolean isOpenSecurity(ScanResult sr) {
+        if (sr == null || sr.capabilities == null) return false;
+        String cap = sr.capabilities.toUpperCase(Locale.ROOT);
+        return !cap.contains("WPA") && !cap.contains("WEP") && !cap.contains("PSK")
+                && !cap.contains("SAE") && !cap.contains("EAP") && !cap.contains("RSN");
     }
 
     /**
-     * 在检测到宿舍 DX-WLAN 信号时，主动从 GD-WLAN 切换连接至 DX-WLAN
+     * 切换到指定 Wi-Fi：优先复用系统已保存配置；仅开放网络允许自动新建无密码配置，
+     * 加密热点（如手机热点）若未在系统保存过密码则绝不覆盖，只记明确提示。
      */
-    private static boolean switchToTargetWifi(Context ctx, String targetSsid) {
+    private static boolean switchToTargetWifi(Context ctx, String targetSsid, boolean isOpenNetwork) {
         try {
             WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
             if (wm == null) return false;
@@ -281,6 +365,10 @@ public class CampusLoginEngine {
             }
 
             if (targetNetId == -1) {
+                if (!isOpenNetwork) {
+                    AppConfig.appendLog(ctx, "WARN", "未在系统找到加密热点 [" + targetSsid + "] 的已保存配置，请先在平板 WLAN 设置中手动连过一次该热点以保存密码");
+                    return false;
+                }
                 WifiConfiguration openCfg = new WifiConfiguration();
                 openCfg.SSID = quotedSsid;
                 openCfg.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE);
@@ -300,16 +388,13 @@ public class CampusLoginEngine {
         return false;
     }
 
-    /**
-     * 向系统注册高优先级 WifiNetworkSuggestion，让系统在自动选网时把 DX-WLAN 排在最高优先级
-     */
-    private static void registerHighPrioritySuggestion(Context ctx, String targetSsid) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && targetSsid != null && !targetSsid.isEmpty()) {
+    private static void registerHighPrioritySuggestion(Context ctx, String openCampusSsid) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && openCampusSsid != null && !openCampusSsid.isEmpty()) {
             try {
                 WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
                 if (wm == null) return;
                 WifiNetworkSuggestion suggestion = new WifiNetworkSuggestion.Builder()
-                        .setSsid(targetSsid)
+                        .setSsid(openCampusSsid)
                         .setPriority(1000)
                         .setIsAppInteractionRequired(false)
                         .build();
