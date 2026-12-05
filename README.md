@@ -4,7 +4,9 @@
 
 - **连在 `DX-WLAN`**：自动静默完成 Portal 认证（零黑窗、不打断当前屏幕）。
 - **连在手机热点**：保持稳定连接，绝不切走、不扫描、不打断游戏/下载。
-- **连在 `GD-WLAN` 或未连网**：自动检测周围信号，发现 `DX-WLAN` 时立刻切过去并完成登录；未发现 `DX-WLAN` 但检测到你的手机热点开启时，自动切到手机热点。
+- **连在 `GD-WLAN` 或未连网**：
+  - 若由系统默认自动连上 `GD-WLAN`（或开机未连网）：自动检测周围信号，发现 `DX-WLAN` 时立刻切过去并完成登录；未发现 `DX-WLAN` 但检测到你的手机热点开启时，自动切到手机热点。
+  - **手动连接智能识别**（Windows 端）：若检测到你在系统右下角**手动点击连上 `GD-WLAN`**（`connMode != auto`），脚本会尊重你的手动选择保持在 `GD-WLAN` 不强行拉回；等后续你切回其他网络或重启/自动重连后再恢复自动优选。
 
 ---
 
@@ -20,6 +22,7 @@ $WlanSsid = "DX-WLAN"
 $HotspotSsid = "你的手机热点名" # 留空表示不启用热点自动切换
 $FallbackSsid = "GD-WLAN"
 $EnableAutoPriority = $true
+$RespectManualFallback = $true # 手动连接 GD-WLAN 时尊重手动选择，不强制拉回 DX/热点
 ```
 
 2. 运行一次 [install_task.ps1](install_task.ps1) 注册计划任务并同步系统 Wi-Fi 优先级：
@@ -31,7 +34,7 @@ powershell -ExecutionPolicy Bypass -File .\install_task.ps1
 ### Windows 端核心机制
 
 - **彻底零黑窗**：三个计划任务全部通过 `wscript.exe` 调用 [run_hidden.vbs](run_hidden.vbs) 以 `SW_HIDE` 运行。
-- **系统底层优先级同步**：`install_task.ps1` 自动配置 `DX-WLAN (优先级1, autoSwitch=no)` > `手机热点 (优先级2, autoSwitch=no)` > `GD-WLAN (优先级3, autoSwitch=yes)`。
+- **系统底层优先级同步**：`install_task.ps1` 自动配置 `DX-WLAN (优先级1)` > `手机热点 (优先级2)` > `GD-WLAN (优先级3)`，并统一关闭系统原生 `autoSwitch`，切换策略完全交由脚本智能控制。
 - **三路无感触发**：
   - `CampusAutoLogin-NetEvent`：XPath 仅监听 `DX-WLAN` 与 `GD-WLAN` 连接事件（屏蔽加速器和家庭 Wi-Fi）。
   - `CampusAutoLogin-Logon`：开机登录桌面 + 锁屏解锁瞬间兜底检测。

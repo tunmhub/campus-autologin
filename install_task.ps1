@@ -63,8 +63,8 @@ try {
             & netsh.exe wlan set profileorder name="$matchedProfile" interface="$ifaceName" priority=$prio 2>$null | Out-Null
             & netsh.exe wlan set profileparameter name="$matchedProfile" connectionmode=auto 2>$null | Out-Null
 
-            # 仅保底网络(如 GD-WLAN)开启 autoSwitch=yes；DX-WLAN 与手机热点保持 autoSwitch=no 防止系统自动切走
-            $autoSw = if ([string]::Equals($matchedProfile, $FallbackSsid, [System.StringComparison]::OrdinalIgnoreCase)) { "yes" } else { "no" }
+            # 统一设为 autoSwitch=no，由本脚本接管智能切换控制权（避免用户手动连接 GD-WLAN 后被系统强行切走）
+            $autoSw = "no"
             & netsh.exe wlan set profileparameter name="$matchedProfile" autoSwitch=$autoSw 2>$null | Out-Null
             Write-Host "已同步系统 Wi-Fi [$matchedProfile] -> 优先级 $prio, autoSwitch=$autoSw" -ForegroundColor Cyan
             $prio++

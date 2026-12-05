@@ -78,6 +78,8 @@ try {
     }
 
     if ($null -eq $EnableAutoPriority) { $EnableAutoPriority = $true }
+    if ($null -eq $RespectManualFallback) { $RespectManualFallback = $true }
+    $ScriptFallbackMarker = Join-Path $LogDir ".script_fallback_connect"
 
     # --- 辅助函数 ---
     function Get-CurrentSsid {
@@ -122,7 +124,36 @@ public class WlanHelper {
     [DllImport("wlanapi.dll")]
     public static extern uint WlanGetProfileList(IntPtr hClientHandle, ref Guid pInterfaceGuid, IntPtr pReserved, out IntPtr ppProfileList);
     [DllImport("wlanapi.dll")]
+    public static extern uint WlanQueryInterface(IntPtr hClientHandle, ref Guid pInterfaceGuid, int OpCode, IntPtr pReserved, out uint pdwDataSize, out IntPtr ppData, out int pWlanOpcodeValueType);
+    [DllImport("wlanapi.dll")]
     public static extern void WlanFreeMemory(IntPtr pMemory);
+
+    public static int GetCurrentConnectionMode() {
+        uint ver; IntPtr handle;
+        if (WlanOpenHandle(2, IntPtr.Zero, out ver, out handle) != 0) return -1;
+        try {
+            IntPtr listPtr;
+            if (WlanEnumInterfaces(handle, IntPtr.Zero, out listPtr) != 0) return -1;
+            try {
+                int count = Marshal.ReadInt32(listPtr, 0);
+                for (int i = 0; i < count; i++) {
+                    IntPtr itemPtr = IntPtr.Add(listPtr, 8 + i * 532);
+                    Guid guid = (Guid)Marshal.PtrToStructure(itemPtr, typeof(Guid));
+                    uint sz; IntPtr dataPtr; int valType;
+                    // 7 = wlan_intf_opcode_current_connection; offset 0 = isState (1=connected), offset 4 = wlanConnectionMode (0=manual profile, 4=auto)
+                    if (WlanQueryInterface(handle, ref guid, 7, IntPtr.Zero, out sz, out dataPtr, out valType) == 0) {
+                        try {
+                            int state = Marshal.ReadInt32(dataPtr, 0);
+                            if (state == 1) {
+                                return Marshal.ReadInt32(dataPtr, 4);
+                            }
+                        } finally { WlanFreeMemory(dataPtr); }
+                    }
+                }
+            } finally { WlanFreeMemory(listPtr); }
+        } finally { WlanCloseHandle(handle, IntPtr.Zero); }
+        return -1;
+    }
 
     public static string[] GetSavedProfiles() {
         var result = new List<string>();
@@ -326,11 +357,79 @@ public class WlanHelper {
         return $false
     }
 
+    function Get-LatestFallbackConnectEvent {
+        param([string]$TargetSsid)
+        try {
+            $safeSsid = $TargetSsid.Replace("'", "''")
+            $xpath = "*[System[EventID=8001]] and *[EventData[Data[@Name='SSID']='$safeSsid']]"
+            $ev = Get-WinEvent -LogName "Microsoft-Windows-WLAN-AutoConfig/Operational" -FilterXPath $xpath -MaxEvents 1 -ErrorAction SilentlyContinue
+            if ($ev) {
+                $xml = [xml]$ev.ToXml()
+                $modeNode = $xml.Event.EventData.Data | Where-Object { $_.Name -eq "ConnectionMode" } | Select-Object -First 1
+                return @{
+                    TimeUtc = $ev.TimeCreated.ToUniversalTime()
+                    Mode = if ($modeNode) { $modeNode.'#text' } else { "" }
+                }
+            }
+        } catch {}
+        return $null
+    }
+
+    function Test-IsManualFallbackConnection {
+        $mode = -1
+        if (Ensure-WlanHelper) {
+            try { $mode = [WlanHelper]::GetCurrentConnectionMode() } catch {}
+        }
+
+        if ($mode -eq 4) {
+            # 4 = wlan_connection_mode_auto（系统自动连接）
+            return $false
+        }
+
+        $latestEv = $null
+        if ($mode -lt 0) {
+            $latestEv = Get-LatestFallbackConnectEvent -TargetSsid $FallbackSsid
+            if ($latestEv -and ($latestEv.Mode -match "自动|auto")) {
+                return $false
+            }
+            if (-not $latestEv -or -not ($latestEv.Mode -match "手动|manual|profile")) {
+                return $false
+            }
+        }
+
+        # 手动 Profile 模式（connMode != 4）：排除脚本自己在状态 E 通过 netsh 发起的保底连接
+        if (Test-Path $ScriptFallbackMarker) {
+            try {
+                $markerRaw = (Get-Content -Path $ScriptFallbackMarker -Raw -ErrorAction Stop).Trim()
+                $markerUtc = [DateTime]::Parse($markerRaw, $null, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+                if (-not $latestEv) {
+                    $latestEv = Get-LatestFallbackConnectEvent -TargetSsid $FallbackSsid
+                }
+                if ($latestEv) {
+                    $diffSec = [Math]::Abs(($latestEv.TimeUtc - $markerUtc).TotalSeconds)
+                    if ($diffSec -le 20) {
+                        return $false
+                    }
+                } else {
+                    if ([Math]::Abs(([DateTime]::UtcNow - $markerUtc).TotalSeconds) -le 20) {
+                        return $false
+                    }
+                }
+            } catch {}
+            Remove-Item -Path $ScriptFallbackMarker -Force -ErrorAction SilentlyContinue
+        }
+        return $true
+    }
+
     # --- 1. 根据当前网络状态执行严格状态机 ---
     $currentSsid = Get-CurrentSsid
     $isDx = Test-SsidEquals $currentSsid $WlanSsid
     $isHotspot = Test-SsidEquals $currentSsid $HotspotSsid
     $isFallback = Test-SsidEquals $currentSsid $FallbackSsid
+
+    if (-not $isFallback -and (Test-Path $ScriptFallbackMarker)) {
+        Remove-Item -Path $ScriptFallbackMarker -Force -ErrorAction SilentlyContinue
+    }
 
     # 状态 A: 已连手机热点 -> 绝不切走、绝不主动扫描
     if ($isHotspot) {
@@ -360,6 +459,13 @@ public class WlanHelper {
         if (-not $EnableAutoPriority) {
             if (-not $PeriodicCheck) {
                 Write-Log "INFO" "当前 WiFi [$currentSsid] 不是 [$WlanSsid]，且自动优选未开启，不处理"
+            }
+            exit 0
+        }
+
+        if ($RespectManualFallback -and (Test-IsManualFallbackConnection)) {
+            if (-not $PeriodicCheck) {
+                Write-Log "INFO" "检测到 [$currentSsid] 为手动连接，尊重手动选择保持连接不切换"
             }
             exit 0
         }
@@ -423,6 +529,9 @@ public class WlanHelper {
                     if (Connect-TargetWifi -TargetSsid $target -TimeoutSec 8) {
                         $currentSsid = Get-CurrentSsid
                         $connectedTarget = $currentSsid
+                        if (Test-SsidEquals $currentSsid $FallbackSsid) {
+                            [System.IO.File]::WriteAllText($ScriptFallbackMarker, [DateTime]::UtcNow.ToString("o"), [System.Text.Encoding]::UTF8)
+                        }
                         Write-Log "OK" "已自动连接至 [$currentSsid]"
                         break
                     }

@@ -9,6 +9,7 @@ $WlanSsid = "DX-WLAN"
 $HotspotSsid = ""          # 选填你的手机热点名称，留空表示不启用热点自动切换
 $FallbackSsid = "GD-WLAN" # 保底公共 Wi-Fi 名称，留空表示不启用
 $EnableAutoPriority = $true
+$RespectManualFallback = $true # 手动点击连接保底网络(GD-WLAN)时尊重手动选择，不再自动切回 DX/热点
 
 # Portal 服务器信息(已探测好,一般不需要改)
 $PortalLoginUrl = "http://172.18.0.11/cgi-bin/wlogin.cgi"
