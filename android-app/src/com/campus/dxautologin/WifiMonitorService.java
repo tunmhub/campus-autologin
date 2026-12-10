@@ -60,6 +60,7 @@ public class WifiMonitorService extends Service {
     public void onCreate() {
         super.onCreate();
         startSilentForeground();
+        CampusLoginEngine.syncCurrentWifiState(this);
         registerWifiNetworkCallback();
         registerScreenUnlockReceiver();
         registerWifiScanReceiver();
@@ -73,6 +74,7 @@ public class WifiMonitorService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        CampusLoginEngine.syncCurrentWifiState(this);
         debouncedTrigger("服务启动巡检", 1000L);
         return START_STICKY;
     }
@@ -124,7 +126,13 @@ public class WifiMonitorService extends Service {
             wifiCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
+                    CampusLoginEngine.onWifiAvailable(WifiMonitorService.this);
                     debouncedTrigger("Wi-Fi连网事件", 1500L);
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    CampusLoginEngine.onWifiLost(WifiMonitorService.this);
                 }
 
                 @Override

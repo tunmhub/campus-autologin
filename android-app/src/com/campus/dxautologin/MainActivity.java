@@ -34,8 +34,11 @@ public class MainActivity extends Activity {
     private EditText etLoginUrl;
     private Switch swAutoEnabled;
     private Switch swPreferDx;
+    private Switch swRespectManualFallback;
     private TextView tvBatteryStatus;
     private TextView tvLocationStatus;
+    private TextView tvLockStatus;
+    private Button btnUnlockGd;
     private TextView tvLogs;
     private Button btnTestLogin;
 
@@ -82,14 +85,14 @@ public class MainActivity extends Activity {
         // 1. 顶部标题卡片
         LinearLayout headerCard = createCard("#1565C0");
         TextView title = new TextView(this);
-        title.setText("DX-WLAN 校园网自动登录 v1.2");
+        title.setText("DX-WLAN 校园网自动登录 v1.3");
         title.setTextColor(Color.WHITE);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         headerCard.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("鸿蒙 4.2 专版 · 连 GD 时自动切 DX / 手机热点 · 已连热点不打断");
+        subtitle.setText("鸿蒙 4.2 专版 · 连 GD 自动切 DX/热点 · 手动连 GD 智能锁定不拉回");
         subtitle.setTextColor(Color.parseColor("#E3F2FD"));
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         subtitle.setPadding(0, dp(6), 0, 0);
@@ -108,8 +111,27 @@ public class MainActivity extends Activity {
 
         tvLocationStatus = new TextView(this);
         tvLocationStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        tvLocationStatus.setPadding(0, dp(2), 0, dp(10));
+        tvLocationStatus.setPadding(0, dp(2), 0, dp(6));
         keepAliveCard.addView(tvLocationStatus);
+
+        tvLockStatus = new TextView(this);
+        tvLockStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tvLockStatus.setPadding(0, dp(2), 0, dp(8));
+        tvLockStatus.setVisibility(View.GONE);
+        keepAliveCard.addView(tvLockStatus);
+
+        btnUnlockGd = createStyledButton("解除手动 GD 锁定（立即恢复自动切网）", "#D97706", Color.WHITE);
+        btnUnlockGd.setVisibility(View.GONE);
+        btnUnlockGd.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                CampusLoginEngine.clearManualFallbackLock(MainActivity.this);
+                refreshSystemStatus();
+                refreshLogsView();
+                Toast.makeText(MainActivity.this, "已解除锁定，恢复自动切网", Toast.LENGTH_SHORT).show();
+            }
+        });
+        keepAliveCard.addView(btnUnlockGd, marginBottom(dp(10)));
 
         LinearLayout kaBtnRow = new LinearLayout(this);
         kaBtnRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -191,6 +213,13 @@ public class MainActivity extends Activity {
         swPreferDx.setPadding(0, dp(12), 0, dp(6));
         configCard.addView(swPreferDx);
 
+        swRespectManualFallback = new Switch(this);
+        swRespectManualFallback.setText("智能识别手动切回 GD-WLAN（手动连 GD 时保持不动，不拉回 DX/热点）");
+        swRespectManualFallback.setTextColor(Color.parseColor("#111827"));
+        swRespectManualFallback.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        swRespectManualFallback.setPadding(0, dp(6), 0, dp(6));
+        configCard.addView(swRespectManualFallback);
+
         swAutoEnabled = new Switch(this);
         swAutoEnabled.setText("开启全场景自动静默登录（连网 / 半夜0点掉线 / 亮屏解锁）");
         swAutoEnabled.setTextColor(Color.parseColor("#111827"));
@@ -222,6 +251,7 @@ public class MainActivity extends Activity {
                     public void onResult(boolean success, String summary) {
                         btnTestLogin.setEnabled(true);
                         btnTestLogin.setText("立即检测 / 测试切换与登录");
+                        refreshSystemStatus();
                         refreshLogsView();
                         Toast.makeText(MainActivity.this, summary, Toast.LENGTH_SHORT).show();
                     }
@@ -289,6 +319,7 @@ public class MainActivity extends Activity {
         etLoginUrl.setText(AppConfig.getLoginUrl(this));
         swAutoEnabled.setChecked(AppConfig.isAutoEnabled(this));
         swPreferDx.setChecked(AppConfig.isPreferDxEnabled(this));
+        swRespectManualFallback.setChecked(AppConfig.isRespectManualFallback(this));
     }
 
     private void saveCurrentConfig(boolean showToast) {
@@ -300,13 +331,15 @@ public class MainActivity extends Activity {
         String url = etLoginUrl.getText().toString().trim();
         boolean auto = swAutoEnabled.isChecked();
         boolean preferDx = swPreferDx.isChecked();
+        boolean respectManual = swRespectManualFallback.isChecked();
 
-        AppConfig.saveConfig(this, u, p, s, hs, fb, url, auto, preferDx);
+        AppConfig.saveConfig(this, u, p, s, hs, fb, url, auto, preferDx, respectManual);
         if (auto) {
             WifiMonitorService.ensureRunning(this);
         } else {
             WifiMonitorService.stopServiceIfRunning(this);
         }
+        refreshSystemStatus();
         if (showToast) {
             Toast.makeText(this, "配置已保存，Wi-Fi 优选切换与静默登录已生效", Toast.LENGTH_SHORT).show();
         }
@@ -335,6 +368,19 @@ public class MainActivity extends Activity {
             } else {
                 tvLocationStatus.setText("Wi-Fi 信号识别权限：⚠ 尚未授予位置权限（无法从 GD 自动切到 DX/热点），请点击下方按钮 2");
                 tvLocationStatus.setTextColor(Color.parseColor("#D97706"));
+            }
+
+            if (tvLockStatus != null && btnUnlockGd != null) {
+                boolean locked = AppConfig.isRespectManualFallback(this) && AppConfig.isManualFallbackLocked(this);
+                if (locked) {
+                    tvLockStatus.setText("当前切换状态：🔒 检测到你手动切到了 " + AppConfig.getFallbackSsid(this) + "，已锁定保持不切回");
+                    tvLockStatus.setTextColor(Color.parseColor("#B45309"));
+                    tvLockStatus.setVisibility(View.VISIBLE);
+                    btnUnlockGd.setVisibility(View.VISIBLE);
+                } else {
+                    tvLockStatus.setVisibility(View.GONE);
+                    btnUnlockGd.setVisibility(View.GONE);
+                }
             }
         } catch (Throwable ignored) {}
     }

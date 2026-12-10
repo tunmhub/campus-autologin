@@ -19,6 +19,8 @@ public class AppConfig {
     private static final String KEY_PROBE_URL = "probe_url";
     private static final String KEY_AUTO_ENABLED = "auto_enabled";
     private static final String KEY_PREFER_DX = "prefer_dx_over_gd";
+    private static final String KEY_RESPECT_MANUAL_FALLBACK = "respect_manual_fallback";
+    private static final String KEY_MANUAL_FALLBACK_LOCK = "manual_fallback_lock";
     private static final String KEY_LOGS = "run_logs";
 
     // 开源通用版默认置空，首次打开应用在界面填写保存即可
@@ -88,6 +90,18 @@ public class AppConfig {
         return prefs(ctx).getBoolean(KEY_PREFER_DX, true);
     }
 
+    public static boolean isRespectManualFallback(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_RESPECT_MANUAL_FALLBACK, true);
+    }
+
+    public static boolean isManualFallbackLocked(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_MANUAL_FALLBACK_LOCK, false);
+    }
+
+    public static void setManualFallbackLocked(Context ctx, boolean locked) {
+        prefs(ctx).edit().putBoolean(KEY_MANUAL_FALLBACK_LOCK, locked).apply();
+    }
+
     public static void saveConfig(
             Context ctx,
             String username,
@@ -97,8 +111,9 @@ public class AppConfig {
             String fallbackSsid,
             String loginUrl,
             boolean autoEnabled,
-            boolean preferDx) {
-        prefs(ctx).edit()
+            boolean preferDx,
+            boolean respectManualFallback) {
+        SharedPreferences.Editor editor = prefs(ctx).edit()
                 .putString(KEY_USERNAME, username == null ? "" : username.trim())
                 .putString(KEY_PASSWORD, password == null ? "" : password)
                 .putString(KEY_SSID, ssid == null ? DEFAULT_SSID : ssid.trim())
@@ -107,7 +122,11 @@ public class AppConfig {
                 .putString(KEY_LOGIN_URL, (loginUrl == null || loginUrl.trim().isEmpty()) ? DEFAULT_LOGIN_URL : loginUrl.trim())
                 .putBoolean(KEY_AUTO_ENABLED, autoEnabled)
                 .putBoolean(KEY_PREFER_DX, preferDx)
-                .apply();
+                .putBoolean(KEY_RESPECT_MANUAL_FALLBACK, respectManualFallback);
+        if (!respectManualFallback) {
+            editor.putBoolean(KEY_MANUAL_FALLBACK_LOCK, false);
+        }
+        editor.apply();
     }
 
     public static synchronized void appendLog(Context ctx, String level, String message) {

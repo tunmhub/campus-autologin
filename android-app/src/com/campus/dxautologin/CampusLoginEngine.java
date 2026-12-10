@@ -17,6 +17,7 @@ import android.net.wifi.WifiNetworkSuggestion;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 
 import java.io.BufferedReader;
 import java.io.InputStream;
@@ -42,6 +43,15 @@ public class CampusLoginEngine {
     private static final AtomicBoolean IS_RUNNING = new AtomicBoolean(false);
     private static volatile long lastOnlineLogTimeMs = 0L;
     private static volatile long lastSwitchAttemptTimeMs = 0L;
+
+    // 手动连 GD 智能识别状态追踪字段
+    private static volatile String lastConnectedSsid = null;
+    private static volatile long lastConnectedTimeMs = 0L;
+    private static volatile String lastLostSsid = null;
+    private static volatile long lastLostTimeMs = 0L;
+    private static volatile long lastFallbackLostTimeMs = 0L;
+    private static volatile long lastAutoSwitchFromFallbackTimeMs = 0L;
+    private static volatile long lastSelfConnectToFallbackTimeMs = 0L;
 
     public interface Callback {
         void onResult(boolean success, String summary);
@@ -76,8 +86,156 @@ public class CampusLoginEngine {
     }
 
     /**
-     * 仅在“未连任何 Wi-Fi”或“当前连在保底网络(GD-WLAN)”时才需要主动扫描切换；
-     * 已连 DX-WLAN、手机热点或其他家庭 Wi-Fi 时返回 false，零扫描零打断。
+     * 服务启动时同步当前已连 Wi-Fi 状态，避免从已连的 DX/热点手动切至 GD 时缺少前态
+     */
+    public static synchronized void syncCurrentWifiState(Context ctx) {
+        if (ctx == null) return;
+        Context appCtx = ctx.getApplicationContext();
+        ConnectivityManager cm = (ConnectivityManager) appCtx.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (findActiveWifiNetwork(cm) != null) {
+            String ssid = getReadableSsid(appCtx);
+            if (ssid != null) {
+                lastConnectedSsid = ssid;
+                lastConnectedTimeMs = System.currentTimeMillis();
+            }
+        }
+    }
+
+    public static void onWifiAvailable(Context ctx) {
+        if (ctx == null) return;
+        Context appCtx = ctx.getApplicationContext();
+        evaluateTransition(appCtx, getReadableSsid(appCtx), false);
+    }
+
+    public static synchronized void onWifiLost(Context ctx) {
+        if (ctx == null) return;
+        Context appCtx = ctx.getApplicationContext();
+        long now = System.currentTimeMillis();
+        if (lastConnectedSsid != null) {
+            lastLostSsid = lastConnectedSsid;
+            lastLostTimeMs = now;
+            String fallbackSsid = AppConfig.getFallbackSsid(appCtx);
+            if (!fallbackSsid.isEmpty() && lastConnectedSsid.equalsIgnoreCase(fallbackSsid)) {
+                lastFallbackLostTimeMs = now;
+            }
+            lastConnectedSsid = null;
+        }
+    }
+
+    public static synchronized void clearManualFallbackLock(Context ctx) {
+        if (ctx == null) return;
+        Context appCtx = ctx.getApplicationContext();
+        boolean wasLocked = AppConfig.isManualFallbackLocked(appCtx);
+        AppConfig.setManualFallbackLocked(appCtx, false);
+        lastAutoSwitchFromFallbackTimeMs = 0L;
+        registerHighPrioritySuggestion(appCtx, AppConfig.getSsid(appCtx));
+        if (wasLocked) {
+            AppConfig.appendLog(appCtx, "INFO", "已手动解除留在 " + AppConfig.getFallbackSsid(appCtx) + " 锁定，恢复自动优选");
+        }
+    }
+
+    private static synchronized void evaluateTransition(Context ctx, String currentSsid, boolean isManualTrigger) {
+        String dxSsid = AppConfig.getSsid(ctx);
+        String hotspotSsid = AppConfig.getHotspotSsid(ctx);
+        String fallbackSsid = AppConfig.getFallbackSsid(ctx);
+        long now = System.currentTimeMillis();
+
+        if (isManualTrigger) {
+            if (AppConfig.isManualFallbackLocked(ctx)) {
+                AppConfig.setManualFallbackLocked(ctx, false);
+                AppConfig.appendLog(ctx, "INFO", "手动触发检测，自动解除留在 " + fallbackSsid + " 锁定");
+            }
+            lastAutoSwitchFromFallbackTimeMs = 0L;
+            return;
+        }
+
+        if (currentSsid == null) {
+            if (AppConfig.isManualFallbackLocked(ctx) && lastFallbackLostTimeMs > 0 && (now - lastFallbackLostTimeMs > 30_000L)) {
+                AppConfig.setManualFallbackLocked(ctx, false);
+                AppConfig.appendLog(ctx, "INFO", "已离开 " + fallbackSsid + " 超过 30 秒，自动解除手动锁定");
+            }
+            return;
+        }
+
+        if (fallbackSsid.isEmpty() || !currentSsid.equalsIgnoreCase(fallbackSsid)) {
+            lastConnectedSsid = currentSsid;
+            lastConnectedTimeMs = now;
+            lastFallbackLostTimeMs = 0L;
+            if (AppConfig.isManualFallbackLocked(ctx)) {
+                AppConfig.setManualFallbackLocked(ctx, false);
+                registerHighPrioritySuggestion(ctx, dxSsid);
+                AppConfig.appendLog(ctx, "INFO", "已连接至 [" + currentSsid + "]，自动解除留在 " + fallbackSsid + " 锁定");
+            }
+            return;
+        }
+
+        // 当前连接的是保底网络 (GD-WLAN)
+        lastFallbackLostTimeMs = 0L;
+        if (lastSelfConnectToFallbackTimeMs > 0 && (now - lastSelfConnectToFallbackTimeMs <= 15_000L)) {
+            lastConnectedSsid = currentSsid;
+            lastConnectedTimeMs = now;
+            return;
+        }
+
+        if (!AppConfig.isManualFallbackLocked(ctx) && AppConfig.isRespectManualFallback(ctx) && isScreenInteractive(ctx)) {
+            String prevHigher = null;
+            if (isHigherManagedSsid(lastConnectedSsid, dxSsid, hotspotSsid)) {
+                prevHigher = lastConnectedSsid;
+            } else if (lastLostSsid != null && (now - lastLostTimeMs <= 25_000L)
+                    && isHigherManagedSsid(lastLostSsid, dxSsid, hotspotSsid)) {
+                prevHigher = lastLostSsid;
+            }
+
+            if (prevHigher != null && isSsidCurrentlyStrong(ctx, prevHigher, -78)) {
+                AppConfig.setManualFallbackLocked(ctx, true);
+                clearHighPrioritySuggestion(ctx, dxSsid);
+                AppConfig.appendLog(ctx, "INFO", "检测到亮屏状态下从强信号 [" + prevHigher + "] 切至 [" + currentSsid + "]，判定为手动连接，锁定保持不切回");
+            } else if (lastAutoSwitchFromFallbackTimeMs > 0 && (now - lastAutoSwitchFromFallbackTimeMs <= 120_000L)) {
+                AppConfig.setManualFallbackLocked(ctx, true);
+                clearHighPrioritySuggestion(ctx, dxSsid);
+                AppConfig.appendLog(ctx, "INFO", "检测到自动切换后用户手动切回 [" + currentSsid + "]，尊重手动选择保持连接不切回");
+            }
+        }
+
+        lastConnectedSsid = currentSsid;
+        lastConnectedTimeMs = now;
+    }
+
+    private static boolean isHigherManagedSsid(String ssid, String dxSsid, String hotspotSsid) {
+        if (ssid == null || ssid.trim().isEmpty()) return false;
+        return (!dxSsid.isEmpty() && ssid.equalsIgnoreCase(dxSsid))
+                || (!hotspotSsid.isEmpty() && ssid.equalsIgnoreCase(hotspotSsid));
+    }
+
+    private static boolean isScreenInteractive(Context ctx) {
+        try {
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            return pm == null || pm.isInteractive();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static boolean isSsidCurrentlyStrong(Context ctx, String targetSsid, int minDbm) {
+        if (targetSsid == null || targetSsid.trim().isEmpty()) return false;
+        try {
+            WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm == null || !wm.isWifiEnabled()) return false;
+            List<ScanResult> results = wm.getScanResults();
+            if (results != null) {
+                for (ScanResult sr : results) {
+                    if (sr != null && sr.SSID != null && sr.SSID.equalsIgnoreCase(targetSsid.trim()) && sr.level >= minDbm) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    /**
+     * 仅在“未连任何 Wi-Fi”或“当前连在保底网络(GD-WLAN)且未被手动锁定”时才需要主动扫描切换；
+     * 已连 DX-WLAN、手机热点、手动留在 GD-WLAN 或其他家庭 Wi-Fi 时返回 false，零扫描零打断。
      */
     public static boolean shouldPeriodicScan(Context ctx) {
         if (!AppConfig.isAutoEnabled(ctx) || !AppConfig.isPreferDxEnabled(ctx)) {
@@ -90,7 +248,13 @@ public class CampusLoginEngine {
         }
         String currentSsid = getReadableSsid(ctx);
         String fallbackSsid = AppConfig.getFallbackSsid(ctx);
-        return currentSsid != null && !fallbackSsid.isEmpty() && currentSsid.equalsIgnoreCase(fallbackSsid);
+        if (currentSsid != null && !fallbackSsid.isEmpty() && currentSsid.equalsIgnoreCase(fallbackSsid)) {
+            if (AppConfig.isRespectManualFallback(ctx) && AppConfig.isManualFallbackLocked(ctx)) {
+                return false;
+            }
+            return true;
+        }
+        return false;
     }
 
     private static void runLoginFlow(Context ctx, String source, boolean isManual, Callback callback) {
@@ -110,12 +274,16 @@ public class CampusLoginEngine {
             return;
         }
 
-        // 仅对开放的校园网 DX-WLAN 注册高优先级系统建议（不对加密手机热点发无密码 suggestion）
-        registerHighPrioritySuggestion(ctx, dxSsid);
-
         ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
         Network wifiNetwork = findActiveWifiNetwork(cm);
         String currentSsid = (wifiNetwork != null) ? getReadableSsid(ctx) : null;
+
+        evaluateTransition(ctx, currentSsid, isManual);
+
+        // 仅在未处于“手动留在 GD”锁定时，才向系统注册 DX-WLAN 高优先级建议
+        if (!(AppConfig.isRespectManualFallback(ctx) && AppConfig.isManualFallbackLocked(ctx))) {
+            registerHighPrioritySuggestion(ctx, dxSsid);
+        }
 
         // 场景 A：当前未连接任何 Wi-Fi -> 按 DX > 热点 > GD 尝试连接最高优先级可见网络
         if (wifiNetwork == null) {
@@ -130,6 +298,11 @@ public class CampusLoginEngine {
                         if (connectedNet != null) {
                             wifiNetwork = connectedNet;
                             currentSsid = getReadableSsid(ctx);
+                            lastConnectedSsid = currentSsid != null ? currentSsid : best.SSID;
+                            lastConnectedTimeMs = System.currentTimeMillis();
+                            if (!fallbackSsid.isEmpty() && best.SSID.equalsIgnoreCase(fallbackSsid)) {
+                                lastSelfConnectToFallbackTimeMs = System.currentTimeMillis();
+                            }
                             AppConfig.appendLog(ctx, "OK", "[" + source + "] 已自动连接至 [" + best.SSID + "]");
                             if (!dxSsid.isEmpty() && !best.SSID.equalsIgnoreCase(dxSsid)) {
                                 notifyCallback(callback, true, "已自动连接 " + best.SSID);
@@ -167,6 +340,10 @@ public class CampusLoginEngine {
                 return;
             }
 
+            if (AppConfig.isRespectManualFallback(ctx) && AppConfig.isManualFallbackLocked(ctx)) {
+                return;
+            }
+
             List<String> higherCandidates = new ArrayList<>();
             if (!dxSsid.isEmpty()) higherCandidates.add(dxSsid);
             if (!hotspotSsid.isEmpty() && !hotspotSsid.equalsIgnoreCase(dxSsid)) higherCandidates.add(hotspotSsid);
@@ -176,6 +353,7 @@ public class CampusLoginEngine {
                 long now = System.currentTimeMillis();
                 if (isManual || (now - lastSwitchAttemptTimeMs > 15_000L)) {
                     lastSwitchAttemptTimeMs = now;
+                    lastAutoSwitchFromFallbackTimeMs = now;
                     AppConfig.appendLog(ctx, "INFO", "[" + source + "] 当前连在 [" + currentSsid + "]，检测到 [" + bestHigher.SSID + "] 信号，正在自动切换...");
                     boolean switched = switchToTargetWifi(ctx, bestHigher.SSID, isOpenSecurity(bestHigher));
                     if (switched) {
@@ -183,6 +361,8 @@ public class CampusLoginEngine {
                         if (newWifi != null) {
                             wifiNetwork = newWifi;
                             currentSsid = getReadableSsid(ctx);
+                            lastConnectedSsid = currentSsid != null ? currentSsid : bestHigher.SSID;
+                            lastConnectedTimeMs = System.currentTimeMillis();
                             AppConfig.appendLog(ctx, "OK", "[" + source + "] 已成功从 [" + fallbackSsid + "] 切换至 [" + bestHigher.SSID + "]");
                             if (!dxSsid.isEmpty() && !bestHigher.SSID.equalsIgnoreCase(dxSsid)) {
                                 // 切换到手机热点后直接结束，无需执行校园网 Portal 登录
@@ -401,6 +581,23 @@ public class CampusLoginEngine {
                 List<WifiNetworkSuggestion> list = new ArrayList<>();
                 list.add(suggestion);
                 wm.addNetworkSuggestions(list);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void clearHighPrioritySuggestion(Context ctx, String openCampusSsid) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && openCampusSsid != null && !openCampusSsid.isEmpty()) {
+            try {
+                WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm == null) return;
+                WifiNetworkSuggestion suggestion = new WifiNetworkSuggestion.Builder()
+                        .setSsid(openCampusSsid)
+                        .setPriority(1000)
+                        .setIsAppInteractionRequired(false)
+                        .build();
+                List<WifiNetworkSuggestion> list = new ArrayList<>();
+                list.add(suggestion);
+                wm.removeNetworkSuggestions(list);
             } catch (Throwable ignored) {}
         }
     }
