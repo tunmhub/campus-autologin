@@ -85,7 +85,7 @@ public class MainActivity extends Activity {
         // 1. 顶部标题卡片
         LinearLayout headerCard = createCard("#1565C0");
         TextView title = new TextView(this);
-        title.setText("DX-WLAN 校园网自动登录 v1.3");
+        title.setText("DX-WLAN 校园网自动登录 v1.3.1");
         title.setTextColor(Color.WHITE);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
         title.setTypeface(Typeface.DEFAULT_BOLD);

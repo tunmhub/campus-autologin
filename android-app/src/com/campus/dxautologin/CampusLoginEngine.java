@@ -150,9 +150,19 @@ public class CampusLoginEngine {
         }
 
         if (currentSsid == null) {
-            if (AppConfig.isManualFallbackLocked(ctx) && lastFallbackLostTimeMs > 0 && (now - lastFallbackLostTimeMs > 30_000L)) {
-                AppConfig.setManualFallbackLocked(ctx, false);
-                AppConfig.appendLog(ctx, "INFO", "已离开 " + fallbackSsid + " 超过 30 秒，自动解除手动锁定");
+            if (AppConfig.isManualFallbackLocked(ctx) && lastFallbackLostTimeMs > 0 && (now - lastFallbackLostTimeMs > 60_000L)) {
+                try {
+                    WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                    if (wm != null && wm.isWifiEnabled()) {
+                        List<ScanResult> results = wm.getScanResults();
+                        // 仅在 Wi-Fi 开启、能扫到周围信号且确实已无 GD-WLAN 信号时，才确认已离开覆盖区并解锁
+                        if (results != null && !results.isEmpty() && !isSsidCurrentlyStrong(ctx, fallbackSsid, -90)) {
+                            AppConfig.setManualFallbackLocked(ctx, false);
+                            registerHighPrioritySuggestion(ctx, dxSsid);
+                            AppConfig.appendLog(ctx, "INFO", "已离开 " + fallbackSsid + " 信号覆盖区，自动解除手动锁定");
+                        }
+                    }
+                } catch (Throwable ignored) {}
             }
             return;
         }
@@ -241,6 +251,9 @@ public class CampusLoginEngine {
         if (!AppConfig.isAutoEnabled(ctx) || !AppConfig.isPreferDxEnabled(ctx)) {
             return false;
         }
+        if (AppConfig.isRespectManualFallback(ctx) && AppConfig.isManualFallbackLocked(ctx)) {
+            return false;
+        }
         ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
         Network wifiNetwork = findActiveWifiNetwork(cm);
         if (wifiNetwork == null) {
@@ -287,6 +300,10 @@ public class CampusLoginEngine {
 
         // 场景 A：当前未连接任何 Wi-Fi -> 按 DX > 热点 > GD 尝试连接最高优先级可见网络
         if (wifiNetwork == null) {
+            if (AppConfig.isRespectManualFallback(ctx) && AppConfig.isManualFallbackLocked(ctx)) {
+                // 手动锁定留在 GD-WLAN 期间，即使遇 AP 漫游闪断或休眠重连也按兵不动，绝不抢连热点或 DX
+                return;
+            }
             if (autoSwitch) {
                 List<String> allCandidates = AppConfig.getPriorityList(ctx);
                 ScanResult best = findBestVisibleResult(ctx, allCandidates);
